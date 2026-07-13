@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 import pytest
 from openai import APIStatusError
 
+import openai_api_server_via_codex.backend as backend_module
 from openai_api_server_via_codex.backend import (
     CodexBackendError,
     CodexHttpBackend,
     DEFAULT_MODELS,
+    _collect_streamed_response,
     _forward_proxy_request_headers,
     _forward_proxy_response_headers,
     _normalize_codex_stream_event,
@@ -51,7 +55,7 @@ def test_prepare_codex_payload_adds_codex_http_defaults_without_overwriting() ->
     assert payload["max_output_tokens"] == 20
 
 
-def test_prepare_codex_payload_adds_missing_tool_and_reasoning_defaults() -> None:
+def test_prepare_codex_payload_defaults_parallel_tool_calls_off() -> None:
     prepared = _prepare_codex_payload(
         {
             "model": "gpt-5.4-mini",
@@ -62,9 +66,215 @@ def test_prepare_codex_payload_adds_missing_tool_and_reasoning_defaults() -> Non
     assert prepared["stream"] is True
     assert prepared["store"] is False
     assert prepared["tool_choice"] == "auto"
-    assert prepared["parallel_tool_calls"] is True
+    assert prepared["parallel_tool_calls"] is False
     assert prepared["text"] == {"verbosity": "low"}
     assert prepared["include"] == ["reasoning.encrypted_content"]
+
+
+def test_prepare_codex_payload_preserves_explicit_parallel_tool_calls_for_regular_models() -> None:
+    prepared = _prepare_codex_payload(
+        {
+            "model": "gpt-5.4-mini",
+            "input": [{"role": "user", "content": "hello"}],
+            "parallel_tool_calls": True,
+        }
+    )
+
+    assert prepared["parallel_tool_calls"] is True
+
+
+def test_prepare_codex_payload_uses_standard_defaults_for_gpt_5_6_models() -> None:
+    for model in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
+        prepared = _prepare_codex_payload(
+            {
+                "model": model,
+                "input": [{"role": "user", "content": "hello"}],
+            }
+        )
+
+        assert prepared["model"] == model
+        assert prepared["stream"] is True
+        assert prepared["store"] is False
+        assert prepared["tool_choice"] == "auto"
+        assert prepared["parallel_tool_calls"] is False
+        assert prepared["include"] == ["reasoning.encrypted_content"]
+        assert "reasoning" not in prepared
+        assert "prompt_cache_key" not in prepared
+
+
+def test_prepare_codex_payload_preserves_gpt_5_6_instructions_and_tools() -> None:
+    prepared = _prepare_codex_payload(
+        {
+            "model": "gpt-5.6-luna",
+            "instructions": "You are concise.",
+            "input": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "name": "lookup"}],
+        }
+    )
+
+    assert prepared["instructions"] == "You are concise."
+    assert prepared["tools"] == [{"type": "function", "name": "lookup"}]
+    assert prepared["input"] == [{"role": "user", "content": "hello"}]
+
+
+def test_prepare_codex_payload_preserves_gpt_5_6_image_detail() -> None:
+    prepared = _prepare_codex_payload(
+        {
+            "model": "gpt-5.6-luna",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "describe"},
+                        {"type": "input_image", "image_url": "data:", "detail": "high"},
+                    ],
+                }
+            ],
+        }
+    )
+
+    assert prepared["input"][0]["content"][1] == {
+        "type": "input_image",
+        "image_url": "data:",
+        "detail": "high",
+    }
+
+
+def test_prepare_codex_payload_preserves_gpt_5_6_reasoning_options() -> None:
+    prepared = _prepare_codex_payload(
+        {
+            "model": "gpt-5.6-luna",
+            "input": [{"role": "user", "content": "hello"}],
+            "reasoning": {"effort": "medium"},
+        }
+    )
+
+    assert prepared["reasoning"] == {"effort": "medium"}
+
+
+def test_prepare_codex_payload_preserves_gpt_5_6_reasoning_context() -> None:
+    prepared = _prepare_codex_payload(
+        {
+            "model": "gpt-5.6-luna",
+            "input": [{"role": "user", "content": "hello"}],
+            "reasoning": {"effort": "medium", "context": "last_turn"},
+        }
+    )
+
+    assert prepared["reasoning"] == {"effort": "medium", "context": "last_turn"}
+
+
+def test_headers_use_codex_cli_identity() -> None:
+    headers = CodexHttpBackend._headers(
+        "account-1",
+        client_version="1.2.3",
+        event_stream=True,
+    )
+
+    assert headers["originator"] == "codex_cli_rs"
+    assert headers["User-Agent"] == "codex_cli_rs/0.0.0 (openai-api-server-via-codex)"
+    assert headers["Origin"] == "https://chatgpt.com"
+    assert headers["OpenAI-Account-ID"] == "account-1"
+    assert "ChatGPT-Account-ID" not in headers
+
+
+def test_headers_add_session_contract_without_lite_routing() -> None:
+    headers = CodexHttpBackend._headers(
+        "account-1",
+        client_version="1.2.3",
+        request_id="session-1",
+        event_stream=True,
+    )
+
+    assert headers["session_id"] == "session-1"
+    assert headers["session-id"] == "session-1"
+    assert headers["x-client-request-id"] == "session-1"
+    assert "x-session-affinity" not in headers
+    assert "x-openai-internal-codex-responses-lite" not in headers
+    assert "version" not in headers
+
+
+async def test_collect_streamed_response_uses_request_parallel_tool_calls_default() -> None:
+    async def stream():
+        yield {"type": "response.output_text.delta", "delta": "hello"}
+
+    response = await _collect_streamed_response(
+        stream(), {"model": "gpt-5.4-mini", "input": "hello"}
+    )
+
+    assert response["parallel_tool_calls"] is False
+
+
+async def test_collect_streamed_response_preserves_request_parallel_tool_calls() -> None:
+    async def stream():
+        yield {"type": "response.output_text.delta", "delta": "hello"}
+
+    response = await _collect_streamed_response(
+        stream(),
+        {"model": "gpt-5.4-mini", "input": "hello", "parallel_tool_calls": True},
+    )
+
+    assert response["parallel_tool_calls"] is True
+
+
+async def test_stream_response_sends_standard_gpt_5_6_payload(
+    monkeypatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeResponses:
+        async def create(self, **payload):
+            captured["payload"] = payload
+
+            async def stream():
+                yield {"type": "response.completed", "response": {"id": "resp_1"}}
+
+            return stream()
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            captured["client_kwargs"] = kwargs
+            self.responses = FakeResponses()
+
+        async def close(self) -> None:
+            captured["closed"] = True
+
+    backend = CodexHttpBackend()
+
+    async def fake_borrow_key() -> tuple[str, str | None]:
+        return "token-1", "account-1"
+
+    monkeypatch.setattr(backend, "_borrow_key", fake_borrow_key)
+    monkeypatch.setattr(backend_module, "AsyncOpenAI", FakeAsyncOpenAI)
+
+    events = [
+        event
+        async for event in backend.stream_response(
+            {
+                "model": "gpt-5.6-luna",
+                "input": [{"role": "user", "content": "hello"}],
+                "parallel_tool_calls": True,
+                "reasoning": {"effort": "medium", "context": "last_turn"},
+            }
+        )
+    ]
+
+    assert events == [{"type": "response.completed", "response": {"id": "resp_1"}}]
+    assert captured["payload"]["model"] == "gpt-5.6-luna"
+    assert captured["payload"]["tool_choice"] == "auto"
+    assert captured["payload"]["parallel_tool_calls"] is True
+    assert "prompt_cache_key" not in captured["payload"]
+    assert captured["payload"]["reasoning"] == {
+        "effort": "medium",
+        "context": "last_turn",
+    }
+    assert captured["payload"]["input"] == [{"role": "user", "content": "hello"}]
+    assert "x-openai-internal-codex-responses-lite" not in captured["client_kwargs"][
+        "default_headers"
+    ]
+    assert "version" not in captured["client_kwargs"]["default_headers"]
+    assert "x-session-affinity" not in captured["client_kwargs"]["default_headers"]
+    assert captured["closed"] is True
 
 
 def test_default_models_match_codex_http_fallback_catalog() -> None:
@@ -79,6 +289,9 @@ def test_default_models_match_codex_http_fallback_catalog() -> None:
         "gpt-5.4",
         "gpt-5.4-mini",
         "gpt-5.5",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
     ]
 
 

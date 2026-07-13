@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import platform
 import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -21,6 +20,8 @@ LOGGER = logging.getLogger("openai_api_server_via_codex.backend")
 install_redacting_filter(LOGGER)
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_BACKEND_HTTP = "codex-http"
+CODEX_ORIGINATOR = "codex_cli_rs"
+CODEX_USER_AGENT = "codex_cli_rs/0.0.0 (openai-api-server-via-codex)"
 DEFAULT_MODELS = [
     "gpt-5.1",
     "gpt-5.1-codex-max",
@@ -32,6 +33,9 @@ DEFAULT_MODELS = [
     "gpt-5.4",
     "gpt-5.4-mini",
     "gpt-5.5",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
 ]
 CODEX_REASONING_INCLUDE = "reasoning.encrypted_content"
 CODEX_RESPONSE_STATUSES = {
@@ -370,17 +374,19 @@ class CodexHttpBackend:
         event_stream: bool = False,
     ) -> dict[str, str]:
         headers = {
-            "originator": "openai-api-server-via-codex",
-            "User-Agent": _user_agent(client_version),
+            "originator": CODEX_ORIGINATOR,
+            "User-Agent": CODEX_USER_AGENT,
+            "Origin": "https://chatgpt.com",
         }
         if event_stream:
             headers["OpenAI-Beta"] = "responses=experimental"
             headers["Accept"] = "text/event-stream"
             headers["Content-Type"] = "application/json"
         if account_id:
-            headers["ChatGPT-Account-ID"] = account_id
+            headers["OpenAI-Account-ID"] = account_id
         if request_id:
             headers["session_id"] = request_id
+            headers["session-id"] = request_id
             headers["x-client-request-id"] = request_id
         return headers
 
@@ -455,7 +461,7 @@ def _prepare_codex_payload(payload: dict[str, Any]) -> dict[str, Any]:
     codex_payload["stream"] = True
     codex_payload["store"] = False
     codex_payload.setdefault("tool_choice", "auto")
-    codex_payload.setdefault("parallel_tool_calls", True)
+    codex_payload.setdefault("parallel_tool_calls", False)
 
     text = codex_payload.get("text")
     text_config = dict(text) if isinstance(text, dict) else {}
@@ -545,10 +551,14 @@ async def _collect_streamed_response(
                 ],
             }
         ],
-        "parallel_tool_calls": True,
+        "parallel_tool_calls": _parallel_tool_calls_value(payload),
         "tool_choice": payload.get("tool_choice") or "auto",
         "tools": payload.get("tools") or [],
     }
+
+
+def _parallel_tool_calls_value(payload: dict[str, Any]) -> bool:
+    return payload.get("parallel_tool_calls") is True
 
 
 def _status_error_message(exc: APIStatusError) -> str:
@@ -577,10 +587,3 @@ def _reset_time_text(value: Any) -> str:
         return ""
     minutes = max(0, round((float(value) - time.time()) / 60))
     return f" Try again in ~{minutes} min."
-
-
-def _user_agent(client_version: str) -> str:
-    return (
-        f"openai-api-server-via-codex/{client_version} "
-        f"({platform.system().lower()} {platform.release()}; {platform.machine()})"
-    )
