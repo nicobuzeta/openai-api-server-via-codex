@@ -42,6 +42,7 @@ from .compat import (
     chat_request_to_response_payload,
     ensure_response_defaults,
     extract_response_text,
+    normalize_response_input,
     prepare_response_payload,
     response_to_chat_completion,
     uses_legacy_chat_functions,
@@ -254,6 +255,10 @@ def create_app(
                     param="previous_response_id",
                 )
             prepared["input"] = stored.context_items + prepared["input"]
+
+        prepared["input"] = normalize_response_input(
+            _resolve_local_item_references(prepared["input"], store)
+        )
 
         if payload.get("stream"):
             backend_payload = {
@@ -2243,6 +2248,20 @@ def _openai_error(
 
 def _unexpected_error_message() -> str:
     return "Internal server error."
+
+
+def _resolve_local_item_references(
+    input_items: list[Any], store: ResponseStore
+) -> list[Any]:
+    resolved: list[Any] = []
+    for item in input_items:
+        if isinstance(item, dict) and item.get("type") == "item_reference":
+            item_id = item.get("id")
+            replacement = store.find_output_item(item_id) if isinstance(item_id, str) else None
+            resolved.append(replacement if replacement is not None else item)
+            continue
+        resolved.append(item)
+    return resolved
 
 
 @dataclass

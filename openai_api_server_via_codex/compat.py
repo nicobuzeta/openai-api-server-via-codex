@@ -40,6 +40,16 @@ class ResponseStore:
     def get(self, response_id: str) -> StoredResponse | None:
         return self._responses.get(response_id)
 
+    def find_output_item(self, item_id: str) -> dict[str, Any] | None:
+        # ponytail: bounded in-memory scan; index only if stored-item volume matters.
+        for stored in reversed(self._responses.values()):
+            for item in stored.response.get("output") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("id") == item_id or item.get("call_id") == item_id:
+                    return copy.deepcopy(item)
+        return None
+
     def delete(self, response_id: str) -> bool:
         return self._responses.pop(response_id, None) is not None
 

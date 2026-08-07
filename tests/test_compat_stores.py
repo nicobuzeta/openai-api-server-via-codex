@@ -34,6 +34,25 @@ def test_response_store_evicts_oldest_entry_when_max_entries_is_reached() -> Non
     assert store.size == 2
 
 
+def test_response_store_resolves_output_items_by_item_or_call_id() -> None:
+    store = ResponseStore(max_entries=2)
+    store.remember(
+        "resp_1",
+        effective_input=[],
+        response={
+            "id": "resp_1",
+            "output": [
+                {"id": "rs_1", "type": "reasoning", "encrypted_content": "opaque"},
+                {"id": "fc_1", "call_id": "call_1", "type": "function_call"},
+            ],
+        },
+    )
+
+    assert store.find_output_item("rs_1")["type"] == "reasoning"
+    assert store.find_output_item("call_1")["id"] == "fc_1"
+    assert store.find_output_item("missing") is None
+
+
 def test_response_store_max_entries_zero_disables_storage() -> None:
     store = ResponseStore(max_entries=0)
 
